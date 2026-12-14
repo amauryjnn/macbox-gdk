@@ -227,6 +227,80 @@ static LOST: [std::sync::atomic::AtomicU64; 2] = [
 /// (`crate::shadow::take_gave_up`).
 static GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// BVH ray statistics (`MACBOX_RAY_STATS=1`) of the current 5-second
+/// window, per shader slot and counter, flat
+/// (`slot * RAY_COUNTER_COUNT + counter`), and when the window opened.
+static RAY_WINDOW: Mutex<([u64; (gdk_shader::emit::RAY_SLOTS * gdk_shader::emit::RAY_COUNTER_COUNT) as usize], Option<std::time::Instant>)> =
+    Mutex::new(([0; (gdk_shader::emit::RAY_SLOTS * gdk_shader::emit::RAY_COUNTER_COUNT) as usize], None));
+
+/// Adds one drained batch of BVH ray statistics to the 5-second window
+/// and, every 5 seconds, logs one line: the window's totals per counter
+/// and its 8 busiest shader slots (by box + triangle tests). Slots are
+/// the host's run-time attribution (`crate::mac_switches::ray_slot_for`),
+/// not a property of the programs.
+pub(crate) fn note_ray_stats(batch: &[[u64; gdk_shader::emit::RAY_COUNTER_COUNT as usize]; gdk_shader::emit::RAY_SLOTS as usize]) {
+    const N: usize = gdk_shader::emit::RAY_COUNTER_COUNT as usize;
+    let mut window = RAY_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let (counts, opened) = &mut *window;
+    for (slot, row) in batch.iter().enumerate() {
+        for (k, &v) in row.iter().enumerate() {
+            counts[slot * N + k] += v;
+        }
+    }
+    let now = std::time::Instant::now();
+    let due = match opened {
+        None => {
+            *opened = Some(now);
+            false
+        }
+        Some(t) => now.duration_since(*t) >= std::time::Duration::from_secs(5),
+    };
+    if !due {
+        return;
+    }
+    *opened = Some(now);
+    let names = gdk_shader::emit::RAY_COUNTER_NAMES;
+    let mut totals = [0u64; gdk_shader::emit::RAY_COUNTER_COUNT as usize];
+    let mut slots: Vec<(u64, usize)> = Vec::new();
+    for slot in 0..gdk_shader::emit::RAY_SLOTS as usize {
+        let row = &counts[slot * N..(slot + 1) * N];
+        for (k, &v) in row.iter().enumerate() {
+            totals[k] += v;
+        }
+        let activity = row[gdk_shader::emit::RAY_BOX_TEST as usize]
+            + row[gdk_shader::emit::RAY_TRI_TEST as usize];
+        if activity > 0 {
+            slots.push((activity, slot));
+        }
+    }
+    slots.sort_by(|a, b| b.cmp(a));
+    let mut line = String::from("ray stats 5s:");
+    for (k, name) in names.iter().enumerate() {
+        line += &format!(" {name}={}", totals[k]);
+    }
+    line += " | top:";
+    for &(_, slot) in slots.iter().take(8) {
+        let row = &counts[slot * N..(slot + 1) * N];
+        line += &format!(
+            " #{slot}(box {}/{}, tri {}/{}/{}, inst {}, invalid {}, null {}, page_miss {}, zero {}, nonfinite {}, loop_cut {})",
+            row[gdk_shader::emit::RAY_BOX_HIT as usize],
+            row[gdk_shader::emit::RAY_BOX_TEST as usize],
+            row[gdk_shader::emit::RAY_TRI_HIT as usize],
+            row[gdk_shader::emit::RAY_TRI_MISS as usize],
+            row[gdk_shader::emit::RAY_TRI_TEST as usize],
+            row[gdk_shader::emit::RAY_INSTANCE as usize],
+            row[gdk_shader::emit::RAY_INVALID as usize],
+            row[gdk_shader::emit::RAY_NULL_PTR as usize],
+            row[gdk_shader::emit::RAY_PAGE_MISS as usize],
+            row[gdk_shader::emit::RAY_NODE_ZERO as usize],
+            row[gdk_shader::emit::RAY_NONFINITE as usize],
+            row[gdk_shader::emit::RAY_LOOP_CUT as usize],
+        );
+    }
+    counts.fill(0);
+    tracing::info!("{line}");
+}
+
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
 /// detiling), then waiting for the GPU.
@@ -2760,6 +2834,11 @@ impl Host {
             }
         }
         free_locks::after_submission(gave_up);
+        // BVH ray statistics (`MACBOX_RAY_STATS=1`): drained and cleared
+        // here, after the submission, logged every 5 seconds.
+        if crate::mac_switches::ray_stats() {
+            note_ray_stats(&crate::shadow::take_ray_stats());
+        }
     }
 
     /// [`Host::finish`]'s second half (mac, split for `lander`): what

@@ -991,6 +991,34 @@ pub(crate) fn view_writes() -> Option<u64> {
     VIEW_WRITES_BUF.get_or_init(|| Ours::new(bytes)).as_ref().map(|w| w.gpu)
 }
 
+/// Takes and clears the BVH ray statistics shaders added to the view-writes
+/// buffer (`MACBOX_RAY_STATS=1`, `gdk_shader::emit::RAY_COUNTERS_AT`). Called
+/// at each submission, so a dword cannot wrap; adds racing with the swap land
+/// in the next batch.
+pub(crate) fn drain_ray_stats() {
+    use gdk_shader::emit::{RAY_COUNTER_COUNT, RAY_COUNTERS_AT, RAY_SLOTS};
+    if !crate::mac_switches::ray_stats() {
+        return;
+    }
+    let Some(Some(w)) = VIEW_WRITES_BUF.get() else { return };
+    const N: usize = RAY_COUNTER_COUNT as usize;
+    // SAFETY: the buffer holds `VIEW_WRITES_BYTES` bytes of shared memory,
+    // 64 KiB aligned; the statistics are its last `RAY_SLOTS * N` dwords.
+    let words = unsafe {
+        std::slice::from_raw_parts(
+            w.at.cast::<std::sync::atomic::AtomicU32>().add(RAY_COUNTERS_AT as usize / 4),
+            RAY_SLOTS as usize * N,
+        )
+    };
+    let mut batch = [[0u64; N]; RAY_SLOTS as usize];
+    for (slot, row) in batch.iter_mut().enumerate() {
+        for (k, cell) in row.iter_mut().enumerate() {
+            *cell = u64::from(words[slot * N + k].swap(0, Ordering::Relaxed));
+        }
+    }
+    crate::host::note_ray_stats(&batch);
+}
+
 /// A zeroed buffer nothing writes: what a vertex buffer slot the title left
 /// unbound reads (D3D12 reads zeros there).
 pub(crate) fn zeros() -> Option<Handle> {

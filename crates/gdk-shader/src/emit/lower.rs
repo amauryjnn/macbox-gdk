@@ -721,6 +721,10 @@ struct Lower<'a> {
     pages: pages::Pages,
     /// Dominating page-table lookup cache (`mem_cache`).
     mem_cache: mem_cache::MemCache,
+    /// A BVH node load is in flight (`lower::bvh`, with
+    /// [`Mac::ray_stats`]): title-memory reads made under it count their
+    /// absent pages in the ray statistics (`lower::mem_cache`).
+    ray_node_load: bool,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -1427,6 +1431,7 @@ impl<'a> Lower<'a> {
             memory_null: None,
             pages: Default::default(),
             mem_cache: Default::default(),
+            ray_node_load: false,
             counters: HashMap::new(),
             abort: None,
             round16: round16(p),
@@ -11397,6 +11402,13 @@ impl<'a> Lower<'a> {
             let t = self.s.m.bool(true);
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+        }
+        // Ray statistics: a walk the limit cut short.
+        if self.x.mac.ray_stats
+            && self.x.p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh")))
+        {
+            let one = self.s.m.i32(1);
+            self.ray_add_in(a, super::RAY_LOOP_CUT, one);
         }
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);

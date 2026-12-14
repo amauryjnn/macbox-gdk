@@ -383,9 +383,12 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
-    VIEW_WRITES, VIEW_WRITES_BYTES,
+    RAY_BOX_HIT, RAY_BOX_TEST, RAY_COUNTER_COUNT, RAY_COUNTER_NAMES, RAY_COUNTERS_AT,
+    RAY_NODE_ZERO, RAY_NONFINITE, RAY_NULL_PTR, RAY_PAGE_MISS, RAY_SLOTS, RAY_TRI_HIT,
+    RAY_INSTANCE, RAY_INVALID, RAY_LOOP_CUT, RAY_TRI_MISS, RAY_TRI_TEST, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS, VIEW_READS, VIEW_READS_VERIFY,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
+    VIEW_WRITES_BYTES,
 };
 
 /// Mac (prep115, [`Options::host_read_marks`]): most programs a read mark's
@@ -966,6 +969,17 @@ pub struct Options {
     /// 24a479d3, `MACBOX_BVH_MISS`). For hosts where the title's
     /// structures are never built. The shader cache keys on it. Mac.
     pub bvh_miss: bool,
+    /// Count the BVH node tests in the buffer bound at `u`[`VIEW_WRITES`]
+    /// (`lower::bvh`, "Ray statistics"): one atomic add per lane and
+    /// counter, grouped by [`Options::ray_slot`]. Diagnostic only
+    /// (`MACBOX_RAY_STATS=1` on the host): off, the emitted code is what
+    /// it was without the switch. The shader cache keys on it, and on
+    /// the slot. Mac.
+    pub ray_stats: bool,
+    /// With [`Options::ray_stats`]: this program's counter slot in
+    /// `0..`[`RAY_SLOTS`], assigned by the host at run time per program.
+    /// The shader cache keys on it (with the switch on). Mac.
+    pub ray_slot: u32,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
@@ -1735,6 +1749,8 @@ fn emit_form_with(
             f16_host: options.f16_host,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
+            ray_stats: options.ray_stats,
+            ray_slot: options.ray_slot,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,

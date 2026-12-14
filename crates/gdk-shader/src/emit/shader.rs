@@ -155,10 +155,54 @@ pub const ATOMIC_LOCKS_GAVE_UP_AT: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
 /// per resource-heap index, set by the reads whose marks the host sets
 /// (`HostShader::host_reads`), so it can count those it did not work out.
 pub const VIEW_READS_VERIFY: u32 = (ATOMIC_LOCKS_GAVE_UP_AT + 4) * 8;
+/// Where the BVH ray statistics start in the buffer bound at
+/// `u`[`VIEW_WRITES`], in bytes: after the written pages, the read marks,
+/// the lock words, the give-up count and the verify read marks
+/// (`Options::ray_stats`). Diagnostic only: nothing reads them unless
+/// `MACBOX_RAY_STATS=1` does.
+pub const RAY_COUNTERS_AT: u32 = (VIEW_READS_VERIFY + HEAP_VIEWS) / 8;
+/// How many shaders the ray statistics group separately: the host assigns
+/// each translated program a slot in `0..RAY_SLOTS` at run time
+/// (`Options::ray_slot`); programs that collide share their counters.
+pub const RAY_SLOTS: u32 = 512;
+/// The ray counters ([`RAY_COUNTER_NAMES`], in this order).
+pub const RAY_BOX_TEST: u32 = 0;
+/// Box tests whose child is hit.
+pub const RAY_BOX_HIT: u32 = 1;
+/// Triangle tests.
+pub const RAY_TRI_TEST: u32 = 2;
+/// Triangle tests that hit.
+pub const RAY_TRI_HIT: u32 = 3;
+/// Triangle tests that miss.
+pub const RAY_TRI_MISS: u32 = 4;
+/// Instance node pointers (type 6): the program reads those nodes itself.
+pub const RAY_INSTANCE: u32 = 5;
+/// Null node pointers.
+pub const RAY_NULL_PTR: u32 = 6;
+/// Node loads whose 64 KiB page is absent from the title page table
+/// (the load reads 0).
+pub const RAY_PAGE_MISS: u32 = 7;
+/// Nodes whose first 16 dwords read all zero.
+pub const RAY_NODE_ZERO: u32 = 8;
+/// Rays whose origin or direction holds a NaN or an infinity.
+pub const RAY_NONFINITE: u32 = 9;
+/// Node pointers of type 7 (procedural, or the invalid sentinel).
+pub const RAY_INVALID: u32 = 10;
+/// Lanes a program with ray tests lost to the loop limit
+/// ([`super::loop_limit`]): the walk was cut, the lane wrote nothing more.
+pub const RAY_LOOP_CUT: u32 = 11;
+/// How many ray counters each shader slot holds.
+pub const RAY_COUNTER_COUNT: u32 = 12;
+/// The ray counters' names, by index above.
+pub const RAY_COUNTER_NAMES: [&str; RAY_COUNTER_COUNT as usize] = [
+    "box_test", "box_hit", "tri_test", "tri_hit", "tri_miss", "instance", "null_ptr",
+    "page_miss", "node_zero", "nonfinite", "invalid", "loop_cut",
+];
 /// The bytes of the buffer bound at `u`[`VIEW_WRITES`]: the written pages,
 /// the read marks, the lock words, the count of lanes that gave up, then
-/// the verify read marks.
-pub const VIEW_WRITES_BYTES: u32 = (VIEW_READS_VERIFY + HEAP_VIEWS) / 8;
+/// the verify read marks, and last the ray statistics.
+pub const VIEW_WRITES_BYTES: u32 =
+    RAY_COUNTERS_AT + RAY_SLOTS * RAY_COUNTER_COUNT * 4;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

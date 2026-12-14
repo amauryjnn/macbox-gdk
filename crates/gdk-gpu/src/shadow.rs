@@ -2148,6 +2148,45 @@ fn take_count(words: &mut [u32]) -> u64 {
     ))
 }
 
+/// After a submission, with `MACBOX_RAY_STATS=1`: the BVH ray statistics
+/// accumulated in the bitmap buffers since the last call, per shader slot
+/// and counter (`gdk_shader::emit::RAY_COUNTER_NAMES`), cleared. Both
+/// bitmaps are summed, as [`take_gave_up`] does.
+pub(crate) fn take_ray_stats() -> [[u64; gdk_shader::emit::RAY_COUNTER_COUNT as usize];
+    gdk_shader::emit::RAY_SLOTS as usize]
+{
+    let mut total = [[0u64; gdk_shader::emit::RAY_COUNTER_COUNT as usize];
+        gdk_shader::emit::RAY_SLOTS as usize];
+    let dwords = (gdk_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
+    for b in BITMAPS.iter().filter_map(|b| b.get()?.as_ref()) {
+        // SAFETY: the mapped buffer of `dwords` dwords; the GPU is done
+        // with it (one submission runs at a time, and none runs now).
+        let words = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, dwords) };
+        take_ray_words(words, &mut total);
+    }
+    total
+}
+
+/// Takes the ray statistics from `words`, a bitmap buffer's dwords, into
+/// `total` (summed over buffers).
+fn take_ray_words(
+    words: &mut [u32],
+    total: &mut [[u64; gdk_shader::emit::RAY_COUNTER_COUNT as usize];
+        gdk_shader::emit::RAY_SLOTS as usize],
+) {
+    let first = (gdk_shader::emit::RAY_COUNTERS_AT / 4) as usize;
+    let n = gdk_shader::emit::RAY_COUNTER_COUNT as usize;
+    for (slot, row) in total.iter_mut().enumerate() {
+        let at = first + slot * n;
+        if at + n > words.len() {
+            break;
+        }
+        for (k, cell) in row.iter_mut().enumerate() {
+            *cell += u64::from(std::mem::take(&mut words[at + k]));
+        }
+    }
+}
+
 /// Heap slots whose texture views shaders read: the marks seen so far (a
 /// slot's stays set in the bitmap until [`forget_read`]), and the slots to
 /// clear at the next [`take_reads`].
@@ -3924,6 +3963,23 @@ pub(crate) mod tests {
     pub(crate) fn forget_lookups() {
         let kept = LOOKUP_CACHE.with(|cell| cell.borrow_mut().take());
         drop(kept);
+    }
+
+    /// The ray statistics drain (`take_ray_words`): per slot and counter,
+    /// summed in and cleared in the buffer; other slots untouched.
+    #[test]
+    fn ray_statistics_are_taken_and_cleared() {
+        const N: usize = gdk_shader::emit::RAY_COUNTER_COUNT as usize;
+        let first = (gdk_shader::emit::RAY_COUNTERS_AT / 4) as usize;
+        let mut words = vec![0u32; (gdk_shader::emit::VIEW_WRITES_BYTES / 4) as usize];
+        words[first + 3 * N + gdk_shader::emit::RAY_TRI_TEST as usize] = 41;
+        words[first + 3 * N + gdk_shader::emit::RAY_PAGE_MISS as usize] = 2;
+        let mut total = [[0u64; N]; gdk_shader::emit::RAY_SLOTS as usize];
+        take_ray_words(&mut words, &mut total);
+        assert_eq!(total[3][gdk_shader::emit::RAY_TRI_TEST as usize], 41);
+        assert_eq!(total[3][gdk_shader::emit::RAY_PAGE_MISS as usize], 2);
+        assert_eq!(total[4][gdk_shader::emit::RAY_TRI_TEST as usize], 0);
+        assert!(words.iter().all(|&w| w == 0), "the drain clears");
     }
 
     /// A shader's read mark of heap slot `slot` in the bitmap of shaders

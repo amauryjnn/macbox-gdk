@@ -806,6 +806,166 @@ fn with_bvh_miss_every_node_misses_on_the_gpu() {
     run_cases_with(false, 2, true, true);
 }
 
+/// `Mac::ray_stats` off emits exactly what it emitted without the switch
+/// (same container, same shader hash: the cache key is that hash); on,
+/// the code differs (and the host's cache key folds the switch and the
+/// slot in too), and the counters bind the view-writes buffer.
+#[test]
+fn ray_stats_off_is_byte_identical_and_on_differs() {
+    let plain = build(false, false);
+    let off = build_with(false, false, lower::Mac { ray_stats: false, ..Default::default() });
+    assert_eq!(off.dxil, plain.dxil, "ray_stats off must emit what today emits");
+    assert_eq!(off.view_marks, plain.view_marks);
+    let on =
+        build_with(false, false, lower::Mac { ray_stats: true, ray_slot: 3, ..Default::default() });
+    assert_ne!(on.dxil, plain.dxil, "ray_stats on must change the emitted code");
+    assert_ne!(
+        super::container::shader_hash(&on.dxil),
+        super::container::shader_hash(&plain.dxil),
+        "ray_stats on must change the cache key"
+    );
+    assert!(on.view_marks, "the counters bind the view-writes buffer");
+}
+
+/// With `Mac::ray_stats` on, one constructed batch makes every counter
+/// rise (slot 3): a triangle hit and miss, an all-zero box node, an
+/// unknown-typed pointer, a null pointer, a NaN origin, and a node on
+/// the page after the mapped one, whose load reads 0. Box and triangle
+/// test totals are exact against the batch; hit + miss = tests; other
+/// slots stay at zero. The result words are not compared here (lanes 4
+/// and 6 point where the reference has no node); the unchanged results
+/// are `intersections_on_the_gpu_equal_the_reference`'s business and
+/// the byte-identical test above.
+#[test]
+fn ray_stats_counters_rise_on_the_gpu() {
+    let slot = 3u32;
+    let shader = build_with(
+        false,
+        true,
+        lower::Mac { ray_stats: true, ray_slot: slot, ..Default::default() },
+    );
+    assert!(shader.memory);
+    let mut rng = Rng(7);
+    let mut cases: Vec<(Vec<u32>, u32, Ray)> = (0..LANES).map(|_| case(&mut rng)).collect();
+    let tri_hit = |c: &(Vec<u32>, u32, Ray)| {
+        c.1 <= 3 && f32::from_bits(intersect(&c.0, c.1, &c.2)[0]).is_finite()
+    };
+    let find = |rng: &mut Rng, want: &dyn Fn(&(Vec<u32>, u32, Ray)) -> bool| {
+        for _ in 0..100_000 {
+            let c = case(rng);
+            if want(&c) {
+                return c;
+            }
+        }
+        panic!("no case found");
+    };
+    cases[0] = find(&mut rng, &|c| tri_hit(c));
+    cases[1] = find(&mut rng, &|c| c.1 <= 3 && !tri_hit(c));
+    cases[2] = (vec![0; 28], 5, cases[2].2);
+    cases[3].1 = 7;
+    cases[7].1 = 6;
+    cases[5].2.origin[0] = f32::NAN;
+    // Effective types: lane 4 (null pointer) and lane 6 (absent page)
+    // are packed as type 0 below.
+    let ty_of = |n: usize| if n == 4 || n == 6 { 0 } else { cases[n].1 };
+    let want_box = 4 * (0..LANES).filter(|&n| matches!(ty_of(n), 4 | 5)).count() as u32;
+    let want_tri = (0..LANES).filter(|&n| ty_of(n) <= 3).count() as u32;
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match (u.root, u.slot) {
+                (RootType::Table, 1) => 0,
+                (RootType::Constants, 0) => (TITLE >> (32 * u.dword)) as u32,
+                _ => panic!("{u:?}"),
+            };
+        }
+        let nodes = (LANES * 64) as u32;
+        let mut data = vec![0u32; LANES * 16 + LANES * 32];
+        for (n, (w, ty, ray)) in cases.iter().enumerate() {
+            let mut ptr = (nodes + 128 * n as u32) >> 3 | ty;
+            if n == 4 {
+                ptr = 0;
+            }
+            if n == 6 {
+                ptr = 0x1_0200 >> 3;
+            }
+            let r = &mut data[16 * n..16 * n + 12];
+            r[0] = ptr;
+            r[1] = ray.extent.to_bits();
+            for k in 0..3 {
+                r[2 + k] = ray.origin[k].to_bits();
+                r[5 + k] = ray.dir[k].to_bits();
+                r[8 + k] = ray.inv[k].to_bits();
+            }
+            let at = LANES * 16 + 32 * n;
+            data[at..at + 28].copy_from_slice(w);
+        }
+        let roots = vec![
+            (0, Root::Constants(ud.clone())),
+            (1, Root::View { srv: true, data: page_table(1, 3) }),
+            (2, Root::Uav(2 * 4096 / 32)),
+            // The view marks (none), then the buffer the counters are in.
+            (3, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE; super::HEAP_VIEWS as usize] }),
+            (4, Root::Uav(super::VIEW_WRITES_BYTES / 4)),
+        ];
+        let views = [
+            View::RawUav((LANES * 4) as u32),
+            View::Memory(&data),
+            View::Pair,
+            View::NullPair,
+            View::Pair,
+        ];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        let counters = out
+            .iter()
+            .find(|o| o.len() == (super::VIEW_WRITES_BYTES / 4) as usize)
+            .unwrap_or_else(|| panic!("{label}: no read-back of the view-writes buffer"));
+        let get = |counter: u32| {
+            counters
+                [(super::RAY_COUNTERS_AT / 4 + slot * super::RAY_COUNTER_COUNT + counter) as usize]
+        };
+        assert_eq!(get(super::RAY_BOX_TEST), want_box, "{label}: box tests");
+        assert!(get(super::RAY_BOX_HIT) <= want_box, "{label}: box hits");
+        assert_eq!(get(super::RAY_TRI_TEST), want_tri, "{label}: triangle tests");
+        assert_eq!(
+            get(super::RAY_TRI_HIT) + get(super::RAY_TRI_MISS),
+            get(super::RAY_TRI_TEST),
+            "{label}: hits + misses"
+        );
+        assert!(get(super::RAY_TRI_HIT) >= 1, "{label}: tri_hit");
+        assert!(get(super::RAY_TRI_MISS) >= 1, "{label}: tri_miss");
+        assert!(get(super::RAY_INSTANCE) >= 1, "{label}: instance");
+        assert!(get(super::RAY_INVALID) >= 1, "{label}: invalid");
+        assert!(get(super::RAY_NULL_PTR) >= 1, "{label}: null_ptr");
+        assert!(get(super::RAY_PAGE_MISS) >= 1, "{label}: page_miss");
+        assert!(get(super::RAY_NODE_ZERO) >= 1, "{label}: node_zero");
+        assert!(get(super::RAY_NONFINITE) >= 1, "{label}: nonfinite");
+        let other =
+            (super::RAY_COUNTERS_AT / 4 + (slot + 1) * super::RAY_COUNTER_COUNT) as usize;
+        assert!(
+            counters[other..other + super::RAY_COUNTER_COUNT as usize].iter().all(|&v| v == 0),
+            "{label}: a neighbouring slot moved"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
 #[test]
 fn intersections_on_the_gpu_equal_the_reference() {
     run_cases(false, 16, false);

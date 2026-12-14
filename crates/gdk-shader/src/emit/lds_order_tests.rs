@@ -30,6 +30,8 @@ const ORDER: Mac = Mac {
     f16_host: false,
     quad_swap: false,
     bvh_miss: false,
+    ray_stats: false,
+    ray_slot: 0,
     lds_rounds: false,
     descriptor_as_data: false,
     whole_wave: false,

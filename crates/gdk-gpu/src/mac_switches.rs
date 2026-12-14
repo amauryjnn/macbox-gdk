@@ -627,6 +627,33 @@ pub(crate) fn bvh_miss() -> bool {
     })
 }
 
+/// Whether BVH node tests are counted (`gdk_shader::emit::Options::ray_stats`):
+/// `MACBOX_RAY_STATS=1`. Off by default; with it off no shader changes and
+/// nothing is drained. Diagnostic only: it answers whether the software
+/// ray tests miss their targets or stop early (absent pages, unknown node
+/// types, all-zero nodes), at the cost of one atomic add per test.
+pub(crate) fn ray_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_RAY_STATS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_RAY_STATS=1: BVH node tests counted per shader slot, logged every 5 s");
+        }
+        on
+    })
+}
+
+/// The ray-statistics slot of one program (`gdk_shader::emit::Options::ray_slot`):
+/// assigned here, at run time, from the program's container, so no slot is
+/// written in any source. Deterministic per container (the shader cache
+/// keys on it with the slot); two programs that collide share their
+/// counters until drained.
+pub(crate) fn ray_slot_for(container: &[u8]) -> u32 {
+    let h = blake3::hash(container);
+    let b = h.as_bytes();
+    u32::from(u16::from_le_bytes([b[0], b[1]])) % gdk_shader::emit::RAY_SLOTS
+}
+
 /// Whether a vector buffer load through a descriptor a program builds
 /// around its own constant table reads the table
 /// (`gdk_shader::emit::Options::code_table_loads`): on by default when

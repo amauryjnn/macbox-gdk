@@ -733,6 +733,18 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // Ray statistics (`MACBOX_RAY_STATS=1`) change the emitted BVH tests
+    // and count into a per-program slot: both fold in, so a counting
+    // translation never reuses a plain one (or another slot's) cache entry.
+    let key = if options.ray_stats {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"ray stats");
+        h.update(&options.ray_slot.to_le_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.fast_fp && options.agx_fast_valu != 0 {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -836,6 +848,9 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        // Per program (`host_shader_with`): only the switch is set here.
+        ray_stats: crate::mac_switches::ray_stats(),
+        ray_slot: 0,
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
@@ -901,6 +916,10 @@ pub(crate) fn host_shader_with(
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
+    // Ray statistics: this program's slot, assigned at run time.
+    if options.ray_stats {
+        options.ray_slot = crate::mac_switches::ray_slot_for(container);
+    }
     let translate = |c: &[u8]| {
         if paired_first(options) {
             let exact = gdk_shader::emit::Options {
@@ -933,6 +952,11 @@ pub(crate) fn host_linked(
 ) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
     let mut options = options;
     options.f16_host = crate::mac_switches::f16_host_for_linked(mesh_hash, pixel_hash);
+    // Ray statistics: the linked pair's slot, from the mesh program's hash.
+    if options.ray_stats {
+        options.ray_slot = u32::from(u16::from_le_bytes([mesh_hash[0], mesh_hash[1]]))
+            % gdk_shader::emit::RAY_SLOTS;
+    }
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
     let translate = move || {
         let (mesh, pixel) = load();
@@ -1471,6 +1495,19 @@ mod tests {
         let on = gdk_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    /// `MACBOX_RAY_STATS` changes the translation and counts into a
+    /// per-program slot, so the cache keys on both; off, the key is the
+    /// one without it.
+    #[test]
+    fn the_cache_keys_on_ray_stats() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { ray_stats: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let other_slot = gdk_shader::emit::Options { ray_stats: true, ray_slot: 7, ..off };
+        assert_ne!(translation_build(on), translation_build(other_slot));
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { ray_stats: false, ..off }));
     }
 
     /// `MACBOX_DESCRIPTOR_AS_DATA` changes the translation, so the cache

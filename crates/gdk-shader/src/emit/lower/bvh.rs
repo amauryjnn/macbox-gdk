@@ -45,6 +45,17 @@
 //!
 //! The numerators' scale is the emulation's own (the hardware's is not
 //! public); programs use the ratios and the denominator's sign.
+//!
+//! *Ray statistics* (`Mac::ray_stats`, `MACBOX_RAY_STATS=1`): each test
+//! adds one to a counter in this program's slot of the buffer bound at
+//! `u1` in the memory space (see `emit::RAY_COUNTERS_AT`), in the lanes
+//! executing it: box tests and hits, triangle tests, hits and misses,
+//! instance and invalid node pointers, null pointers, node loads on a
+//! page the table does not hold (they read 0), all-zero nodes, and rays
+//! with a NaN or infinite origin or direction, and lanes the loop limit
+//! took out of a program with such tests. The host drains and
+//! clears the slots after a submission and logs the totals. Off, not
+//! one extra instruction is emitted, so the translation is unchanged.
 
 use super::{Lower, Why};
 use crate::emit::bitcode::{Bin, Cast, V, pred};
@@ -214,6 +225,42 @@ impl Lower<'_> {
         Ok((nodes, node, ray, out, guard))
     }
 
+    /// Adds `flag` (0 or 1 per lane; `None`: one) to ray statistic
+    /// `counter` in this program's slot. Nothing at all with
+    /// [`Mac::ray_stats`] off. No branch: callers sit inside blocks whose
+    /// ends they set themselves, so a guard here would be cut off. The add
+    /// is operation 0 of `atomicBinOp` on the buffer bound at `u1` in the
+    /// memory space (the view-writes buffer, past its marks), as the
+    /// atomic-lock give-up count; the host drains and clears the slots.
+    pub(crate) fn ray_count(&mut self, counter: u32, flag: Option<V>) {
+        if !self.x.mac.ray_stats {
+            return;
+        }
+        let by = match flag {
+            Some(f) => self.s.m.cast(self.cur, Cast::ZExt, f, self.s.t.i32),
+            None => self.s.m.i32(1),
+        };
+        self.ray_add(counter, by);
+    }
+
+    /// Adds the dword `by` to ray statistic `counter` ([`Self::ray_count`]).
+    fn ray_add(&mut self, counter: u32, by: V) {
+        self.ray_add_in(self.cur, counter, by);
+    }
+
+    /// [`Self::ray_add`] in DXIL block `block`.
+    pub(super) fn ray_add_in(&mut self, block: usize, counter: u32, by: V) {
+        let bitmap = self.s.view_writes_handle();
+        let at = self.s.m.i32(
+            crate::emit::RAY_COUNTERS_AT
+                + 4 * (self.x.mac.ray_slot * crate::emit::RAY_COUNTER_COUNT + counter),
+        );
+        let iu = self.s.m.undef(self.s.t.i32);
+        // Operation 0 is add.
+        let zero = self.s.m.i32(0);
+        self.atomic_bin_op(block, &[bitmap, zero, at, iu, iu, by]);
+    }
+
     /// The four result dwords of `ray` against the node `node` points to.
     fn bvh_lanes(&mut self, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
         let c = self.cur;
@@ -224,6 +271,28 @@ impl Lower<'_> {
         // Only types 0..=3 (triangle) and 4..=5 (box16/box32) touch node memory;
         // invalid sentinels (7) and instance nodes (6) skip the 64-byte load entirely.
         let valid = self.s.m.cmp(c, pred::IULT, ty, six);
+        if self.x.mac.ray_stats {
+            let instance = self.s.m.cmp(c, pred::EQ, ty, six);
+            self.ray_count(crate::emit::RAY_INSTANCE, Some(instance));
+            let seven = self.s.m.i32(7);
+            let invalid = self.s.m.cmp(c, pred::EQ, ty, seven);
+            self.ray_count(crate::emit::RAY_INVALID, Some(invalid));
+            let zero = self.s.m.i32(0);
+            let null = self.s.m.cmp(c, pred::EQ, node, zero);
+            self.ray_count(crate::emit::RAY_NULL_PTR, Some(null));
+            // NaN or infinite in the origin or direction: the exponent
+            // is all ones. (The inverse direction is not counted: a zero
+            // direction component makes it infinite by construction.)
+            let exp = self.s.m.i32(0x7F80_0000);
+            let mut bad = self.s.m.bool(false);
+            for v in ray.origin.iter().chain(ray.dir.iter()) {
+                let bits = self.as_int(*v);
+                let e = self.s.m.bin(c, Bin::And, bits, exp);
+                let is = self.s.m.cmp(c, pred::EQ, e, exp);
+                bad = self.s.m.bin(c, Bin::Or, bad, is);
+            }
+            self.ray_count(crate::emit::RAY_NONFINITE, Some(bad));
+        }
         let at_valid = self.begin_guarded(Some(valid));
         let (w_head, head) = match self.node_dwords(nodes, 0, 16, None) {
             Ok(v) => v,
@@ -232,6 +301,18 @@ impl Lower<'_> {
                 return Err(why);
             }
         };
+        if self.x.mac.ray_stats {
+            // The node's first 16 dwords read all zero (an absent page
+            // above reads 0 too, and counts there as well).
+            let c = self.cur;
+            let zero = self.s.m.i32(0);
+            let mut any = zero;
+            for &x in &w_head {
+                any = self.s.m.bin(c, Bin::Or, any, x);
+            }
+            let is_zero = self.s.m.cmp(c, pred::EQ, any, zero);
+            self.ray_count(crate::emit::RAY_NODE_ZERO, Some(is_zero));
+        }
         let c = self.cur;
         let four = self.s.m.i32(4);
         // Inside `ty < 6`, `ty >= 4` cleanly partitions box (4, 5) vs triangle (0..=3).
@@ -336,7 +417,10 @@ impl Lower<'_> {
         let hi = self.s.m.bin(c, Bin::And, hi, mask);
         // A node (64 bytes, 64-byte aligned) lies in one 64 KiB page.
         self.pages.one_page = true;
+        let node_load = self.ray_node_load;
+        self.ray_node_load = true;
         let (h, at) = self.memory(lo, hi, 4 * dwords, false, false, None);
+        self.ray_node_load = node_load;
         self.pages.one_page = false;
         let lookup = Lookup { h, at, lo };
         (self.raw_dwords(&lookup, 0, dwords), lookup)
@@ -500,6 +584,20 @@ impl Lower<'_> {
                     ch[i] = l.s.m.select(blk, hit, w[i], none);
                     ky[i] = near;
                 }
+            }
+            if l.x.mac.ray_stats {
+                // Four boxes a node; a hit child is one that does not come
+                // back as `none` (a child pointer of `none` itself sorts
+                // as no child anyway).
+                let mut hits = l.s.m.i32(0);
+                for &child in &ch {
+                    let is = l.s.m.cmp(blk, pred::NE, child, none);
+                    let is = l.s.m.cast(blk, Cast::ZExt, is, l.s.t.i32);
+                    hits = l.s.m.bin(blk, Bin::Add, hits, is);
+                }
+                let four = l.s.m.i32(4);
+                l.ray_add(crate::emit::RAY_BOX_TEST, four);
+                l.ray_add(crate::emit::RAY_BOX_HIT, hits);
             }
             l.s.m.terminate(blk, super::Term::Br(merge));
             (ch, ky, blk)
@@ -715,6 +813,13 @@ impl Lower<'_> {
             l.s.m.select(c, hit, x, nil)
         };
         let (bi, bj) = (pickb(self, 0), pickb(self, 2));
+        if self.x.mac.ray_stats {
+            self.ray_count(crate::emit::RAY_TRI_TEST, None);
+            self.ray_count(crate::emit::RAY_TRI_HIT, Some(hit));
+            let t = self.s.m.bool(true);
+            let missed = self.s.m.bin(c, Bin::Xor, hit, t);
+            self.ray_count(crate::emit::RAY_TRI_MISS, Some(missed));
+        }
         let inf = self.s.m.i32(f32::INFINITY.to_bits());
         let onei = self.s.m.i32(1.0f32.to_bits());
         let tn = self.as_int(tnum);

@@ -631,6 +631,17 @@ impl Lower<'_> {
         }
         let (e, already_marked) =
             self.memory_lookup_cached(lo, hi, bytes, write, coherent, active);
+        if !write && self.ray_node_load && self.x.mac.ray_stats {
+            // A BVH node load on a page the table does not hold: the
+            // load reads 0 there (`lower::bvh`, ray statistics). Counted
+            // per executing lane of the load, marked or cached alike.
+            let c = self.cur;
+            let g = match active {
+                Some(a) => self.s.m.bin(c, Bin::And, e.miss, a),
+                None => e.miss,
+            };
+            self.ray_count(crate::emit::RAY_PAGE_MISS, Some(g));
+        }
         if write {
             if !already_marked {
                 let c = self.cur;

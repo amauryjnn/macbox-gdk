@@ -831,6 +831,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
+    super::pages::drain_ray_stats();
     if let Some(t0) = t0 {
         COMPLETE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }

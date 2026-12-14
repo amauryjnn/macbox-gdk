@@ -202,6 +202,17 @@ pub(crate) struct Mac {
     /// structures are never built here (the builder held back): its walks
     /// then end at the root instead of in whatever lies in that memory.
     pub bvh_miss: bool,
+    /// Count the BVH node tests (`super::bvh`, `emit::Options::ray_stats`;
+    /// `MACBOX_RAY_STATS=1`): box and triangle tests, hits and misses,
+    /// unreadable or unknown-typed nodes, null pointers, absent pages,
+    /// all-zero nodes and non-finite rays, per executing lane. The adds
+    /// land in this program's slot ([`Mac::ray_slot`]) of the buffer bound
+    /// at `u1` in the memory space, which the host drains after a
+    /// submission. Off (the default), nothing extra is emitted.
+    pub ray_stats: bool,
+    /// With [`Mac::ray_stats`]: this program's counter slot, assigned by
+    /// the host at run time (`emit::Options::ray_slot`).
+    pub ray_slot: u32,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],
